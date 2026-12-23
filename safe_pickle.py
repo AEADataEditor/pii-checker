@@ -9,6 +9,10 @@ like). Anything else -- os.system, builtins.eval, pandas.read_pickle,
 numpy.load, an arbitrary getattr -- is refused before it is imported or
 called, and the whole file is refused with it.
 
+Allowed classes and functions are themselves protected: a pickle cannot use
+BUILD (or anything else) to set attributes on them, which would otherwise let
+one file change how pandas behaves for every file read after it.
+
 The allowlist was built from the names that pandas 3 / NumPy 2 pickles
 actually reference, plus the older pandas names that pandas' own
 pickle_compat maps to current ones. A pickle from a version that uses a name
@@ -22,6 +26,7 @@ import io
 import lzma
 import pickle
 import sys
+import types
 
 import numpy as np
 import pandas as pd
@@ -46,7 +51,7 @@ _SAFE_STDLIB = {
     ('builtins', 'slice'), ('builtins', 'range'), ('builtins', 'complex'),
     ('builtins', 'set'), ('builtins', 'frozenset'), ('builtins', 'bytearray'),
     ('builtins', 'bytes'), ('builtins', 'object'),
-    ('copyreg', '_reconstructor'),            # protocol 0/1 objects; its class arguments are checked too
+    ('copyreg', '_reconstructor'),            # protocol 0/1 objects; the classes it is given must come through find_class too
     ('datetime', 'date'), ('datetime', 'datetime'), ('datetime', 'time'),
     ('datetime', 'timedelta'), ('datetime', 'timezone'),
     ('decimal', 'Decimal'), ('fractions', 'Fraction'),
@@ -91,10 +96,7 @@ _SAFE_LIBRARY_BASES = (
 
 
 def _resolve(module, name):
-    obj = importlib.import_module(module)
-    for part in name.split('.'):
-        obj = getattr(obj, part)
-    return obj
+    return getattr(importlib.import_module(module), name)
 
 
 def _pandas_internals_managers():
@@ -136,11 +138,46 @@ def _safe_encode(obj, encoding='utf-8', errors='strict'):
     return obj.encode(encoding, errors)
 
 
-class RestrictedUnpickler(pickle.Unpickler):
+_MISSING = object()
+
+# Objects BUILD must never modify: anything that is shared by the whole process
+# rather than created by this pickle
+_SHARED_TYPES = (type, types.FunctionType, types.BuiltinFunctionType, types.MethodType,
+                 types.BuiltinMethodType, types.ModuleType)
+
+
+class RestrictedUnpickler(pickle._Unpickler):
+    """The pure-Python unpickler (the C one cannot have its BUILD changed), with
+    find_class limited to the allowlist and BUILD refused on shared objects."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._globals = set()   # ids of everything find_class has handed out
+
     def find_class(self, module, name):
+        obj = self._find_class(module, name)
+        self._globals.add(id(obj))
+        return obj
+
+    def load_build(self):
+        target = self.stack[-2]   # the top of the stack is the state; below it, what it is applied to
+        if id(target) in self._globals or isinstance(target, _SHARED_TYPES):
+            raise UnsafePickleError(
+                f"setting state on {getattr(target, '__qualname__', type(target).__name__)} "
+                "(a class or function shared by the whole program) is not allowed")
+        super().load_build()
+
+    dispatch = dict(pickle._Unpickler.dispatch)
+    dispatch[pickle.BUILD[0]] = load_build
+
+    def _find_class(self, module, name):
         module, name = _PANDAS_RENAMES.get((module, name), (module, name))
         module = _MODULE_ALIASES.get(module, module)
         full = f"{module}.{name}"
+        if '.' in name:
+            # protocol 4 dotted names reach attributes of attributes (methods, or
+            # submodules that NumPy imports on first access): never needed for data
+            raise UnsafePickleError(f"{full} is not allowed (dotted name)")
         if (module, name) == ('builtins', 'getattr'):
             return _safe_getattr
         if (module, name) == ('_codecs', 'encode'):
@@ -154,11 +191,11 @@ class RestrictedUnpickler(pickle.Unpickler):
             # submodules (their test suites, say) is not needed and not wanted
             if module not in sys.modules:
                 raise UnsafePickleError(f"{full} is not allowed (module not loaded)")
-            # the object found must still be on the list before it is returned
-            try:
-                obj = _resolve(module, name)
-            except Exception as e:
-                raise UnsafePickleError(f"{full} is not available ({e})") from None
+            # look the name up in the module's own namespace: getattr would run the
+            # module's __getattr__, which in NumPy imports submodules on first use
+            obj = vars(sys.modules[module]).get(name, _MISSING)
+            if obj is _MISSING:
+                raise UnsafePickleError(f"{full} is not available")
             if _is_safe_library_object(obj):
                 return obj
             raise UnsafePickleError(f"{full} is not allowed")

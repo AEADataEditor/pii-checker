@@ -535,3 +535,56 @@ def test_max_decimals_counts_distinct_values():
     assert column_filter._max_decimals(pd.Series([1.0, 2.0] * 1000)) == 0
     assert column_filter._max_decimals(pd.Series([0.5, 12.34567, 0.5, 3.0])) == 5
     assert column_filter._max_decimals(pd.Series([7.25] * 5000 + [7.123])) == 3
+
+
+def test_safe_pickle_cannot_modify_shared_classes_or_functions():
+    # BUILD on a class or function would change pandas for every later file
+    import pickle
+    import pandas as pd
+    import pytest
+    import safe_pickle
+
+    def build(module, name, state_key):
+        return (pickle.PROTO + b'\x02' + pickle.GLOBAL + f"{module}\n{name}\n".encode() + pickle.NONE
+                + pickle.EMPTY_DICT + pickle.BINUNICODE + len(state_key).to_bytes(4, 'little') + state_key.encode()
+                + pickle.NONE + pickle.SETITEM + pickle.TUPLE2 + pickle.BUILD + pickle.STOP)
+    before_iter = pd.Index.__iter__
+    for module, name, key in (('pandas', 'Index', '__iter__'), ('pandas', 'DataFrame', 'columns'),
+                              ('pandas.core.indexes.base', '_new_Index', '__defaults__'),
+                              ('pandas', 'NA', 'x'), ('datetime', 'date', 'today')):
+        with pytest.raises(safe_pickle.UnsafePickleError):
+            safe_pickle.loads(build(module, name, key))
+    assert pd.Index.__iter__ is before_iter
+    assert list(pd.DataFrame({'a': [1]}).columns) == ['a']
+
+
+def test_safe_pickle_refuses_dotted_names_without_importing():
+    # run in a fresh interpreter, so sys.modules shows exactly what the load imported
+    import subprocess, sys, os
+    code = r'''
+import pickle, sys, safe_pickle
+before = set(sys.modules)
+for module, name in (('numpy', 'testing.TestCase'), ('numpy', 'testing'), ('pandas', 'DataFrame.to_csv')):
+    m, n = module.encode(), name.encode()
+    data = (pickle.PROTO + b'\x04' + pickle.SHORT_BINUNICODE + bytes([len(m)]) + m
+            + pickle.SHORT_BINUNICODE + bytes([len(n)]) + n + pickle.STACK_GLOBAL + pickle.STOP)
+    try:
+        safe_pickle.loads(data)
+        print('LOADED', module, name)
+    except safe_pickle.UnsafePickleError:
+        pass
+print(sorted(m for m in set(sys.modules) - before if m.startswith(('numpy.testing', 'unittest'))))
+'''
+    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True,
+                         cwd=os.path.dirname(os.path.abspath(__file__)))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == '[]', out.stdout
+
+
+def test_flatten_pickled_frame_name_clashes():
+    import pandas as pd
+    from loader import _flatten_pickled_frame
+    a = pd.DataFrame({'name': ['x', 'y'], 'v': [1, 2]}, index=pd.Index(['p', 'q'], name='name'))
+    assert list(_flatten_pickled_frame(a).columns) == ['name', 'name.1', 'v']
+    b = pd.DataFrame([[1, 2, 3]], columns=['a', 'a.1', 'a'])
+    assert list(_flatten_pickled_frame(b).columns) == ['a', 'a.1', 'a.2']

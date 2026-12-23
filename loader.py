@@ -73,16 +73,25 @@ def _read_dta(file_path, row_limit, encoding):
 #   nrows      - number of rows in the dataframe
 def _flatten_pickled_frame(df):
     """A pickled DataFrame can keep data in its index (e.g. after set_index('id')),
-    have MultiIndex or duplicate column names: make it a plain table of columns."""
+    have MultiIndex or duplicate column names: make it a plain table of columns
+    with unique names."""
     if not isinstance(df.index, pd.RangeIndex) or any(n is not None for n in df.index.names):
-        df = df.reset_index()
+        # an index level may share its name with a column: allow it, then rename below
+        df = df.reset_index(allow_duplicates=True)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [' / '.join(str(p) for p in c if str(p) != '') for c in df.columns]
     if not df.columns.is_unique:
-        seen, cols = {}, []
+        used = set(df.columns)
+        seen, cols = set(), []
         for c in df.columns:
-            seen[c] = seen.get(c, 0) + 1
-            cols.append(c if seen[c] == 1 else f"{c}.{seen[c] - 1}")
+            if c in seen:
+                k = 1
+                while f"{c}.{k}" in used:
+                    k += 1
+                c = f"{c}.{k}"
+                used.add(c)
+            seen.add(c)
+            cols.append(c)
         df.columns = cols
     return df
 
