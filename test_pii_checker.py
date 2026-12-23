@@ -355,3 +355,115 @@ def test_prompt_and_saved_tabulation_use_the_same_sample(monkeypatch):
     s = pd.Series([f"value number {i}" for i in range(500)], name='c')  # > MAX_UNIQUE_FULL: random sample
     result = column_checker.check_column(s, 'c', 'c', 500)
     assert seen['prompt'].endswith(result['tabulation'])
+
+
+# --- safe pickle reader ------------------------------------------------------
+
+def _sample_pickle_objects():
+    import datetime, decimal, zoneinfo
+    import numpy as np
+    import pandas as pd
+    n = 6
+    df = pd.DataFrame({
+        'i': np.arange(n), 'f': np.linspace(0, 1, n), 'b': [True, False] * 3, 's': list('abcdef'),
+        'obj': [1, 'x', None, 2.5, (1, 2), [3]], 'cat': pd.Categorical(list('xyxyzz')),
+        'dt': pd.date_range('2024-01-01', periods=n), 'dttz': pd.date_range('2024-01-01', periods=n, tz='UTC'),
+        'dtzi': pd.date_range('2024-01-01', periods=n, tz=zoneinfo.ZoneInfo('America/New_York')),
+        'td': pd.to_timedelta(np.arange(n), unit='h'), 'I64': pd.array([1, None, 3, 4, 5, 6], dtype='Int64'),
+        'str': pd.array(list('abcdef'), dtype='string'), 'boolean': pd.array([True, None] * 3, dtype='boolean'),
+        'F64': pd.array([1.5, None] * 3, dtype='Float64'), 'per': pd.period_range('2024-01', periods=n, freq='M'),
+        'intv': pd.interval_range(0, n), 'u8': np.arange(n, dtype='uint8'), 'c': np.arange(n) + 1j,
+        'pydt': [datetime.date(2024, 1, i + 1) for i in range(n)], 'dec': [decimal.Decimal('1.5')] * n,
+        'scal': pd.Series([pd.Timestamp('2024-01-01'), pd.NaT, pd.Timedelta('1h'), pd.Period('2024-01', 'M'),
+                           np.datetime64('2024-01-01'), b'bytes'], dtype=object),
+    })
+    return {
+        'df': df, 'series': df['s'], 'multiindex': df.set_index(['s', 'i']), 'dtindex': df.set_index('dt'),
+        'tdindex': pd.DataFrame({'x': range(3)}, index=pd.timedelta_range('1h', periods=3)),
+        'pindex': pd.DataFrame({'x': range(3)}, index=pd.period_range('2024', periods=3, freq='Y')),
+        'cindex': pd.DataFrame({'x': range(3)}, index=pd.CategoricalIndex(list('aab'))),
+        'iindex': pd.DataFrame({'x': range(3)}, index=pd.interval_range(0, 3)),
+        'colmulti': pd.DataFrame(np.ones((2, 2)), columns=pd.MultiIndex.from_tuples([('a', 1), ('b', 2)])),
+        'sparse': pd.DataFrame({'sp': pd.arrays.SparseArray([0, 0, 1])}),
+        'dict': {'a': df, 'b': df[['i']]},
+    }
+
+
+def test_safe_pickle_reads_pandas_objects_in_every_protocol():
+    import pickle
+    import pandas as pd
+    import safe_pickle
+    for name, obj in _sample_pickle_objects().items():
+        for proto in range(0, pickle.HIGHEST_PROTOCOL + 1):
+            back = safe_pickle.loads(pickle.dumps(obj, protocol=proto))
+            if isinstance(obj, dict):
+                for k in obj:
+                    pd.testing.assert_frame_equal(back[k], obj[k])
+            elif isinstance(obj, pd.Series):
+                pd.testing.assert_series_equal(back, obj)
+            else:
+                pd.testing.assert_frame_equal(back, obj)
+
+
+class _Evil:
+    """Pickles to a call of func(*args) when loaded."""
+    def __init__(self, func, args):
+        self.func, self.args = func, args
+
+    def __reduce__(self):
+        return self.func, self.args
+
+
+def test_safe_pickle_refuses_code_execution(tmp_path):
+    import builtins, codecs, os, pickle, subprocess, sys
+    import numpy as np
+    import pandas as pd
+    import pytest
+    import safe_pickle
+    marker = tmp_path / 'ran'
+    attacks = [
+        _Evil(os.system, (f'touch {marker}',)),
+        _Evil(subprocess.call, (['touch', str(marker)],)),
+        _Evil(builtins.eval, (f"open({str(marker)!r}, 'w')",)),
+        _Evil(builtins.exec, (f"open({str(marker)!r}, 'w')",)),
+        _Evil(pd.read_pickle, (str(tmp_path / 'other.pkl'),)),     # in pandas, but not allowed
+        _Evil(pd.read_csv, ('/etc/passwd',)),
+        _Evil(np.load, (str(tmp_path / 'other.npy'),)),
+        _Evil(builtins.getattr, (_Evil(__import__, ('os',)), 'system')),  # getattr on anything but ZoneInfo
+        _Evil(builtins.getattr, (pd.DataFrame, 'to_pickle')),
+        _Evil(codecs.encode, ('x', 'rot13')),                     # only latin1 is used by pickle
+        pd.DataFrame({'x': [_Evil(os.system, (f'touch {marker}',))]}, dtype=object),  # hidden in a cell
+    ]
+    for attack in attacks:
+        data = pickle.dumps(attack, protocol=2)
+        with pytest.raises(safe_pickle.UnsafePickleError):
+            safe_pickle.loads(data)
+    # a hand-written pickle for a dotted name reaching a method, and a module whose import has side effects
+    for module, name in (('pandas', 'DataFrame.to_csv'), ('antigravity', 'x'), ('os', 'system')):
+        data = b'\x80\x04\x95' + b'\x00' * 8 + pickle.SHORT_BINUNICODE + bytes([len(module)]) + module.encode() \
+            + pickle.SHORT_BINUNICODE + bytes([len(name)]) + name.encode() + pickle.STACK_GLOBAL + pickle.STOP
+        with pytest.raises(safe_pickle.UnsafePickleError):
+            safe_pickle.loads(data)
+    assert 'antigravity' not in sys.modules      # refused before it was imported
+    assert not marker.exists()
+
+
+def test_loader_reads_pickles_into_plain_tables(tmp_path):
+    import bz2, os, pickle
+    import pandas as pd
+    from loader import load_data
+    df = pd.DataFrame({'respondent': [101, 102], 'name': ['A B', 'C D']}).set_index('respondent')
+    df.to_pickle(tmp_path / 'a.pkl')
+    out = load_data(str(tmp_path / 'a.pkl'))
+    assert len(out) == 1 and list(out[0][2].columns) == ['respondent', 'name']   # index kept as a column
+    with bz2.open(tmp_path / 'b.pickle.bz2', 'wb') as f:
+        pickle.dump({'main': df.reset_index(), 'extra': df['name']}, f)
+    out = load_data(str(tmp_path / 'b.pickle.bz2'))
+    assert [t[1] for t in out] == ['main', 'extra'] and out[0][4] == 2
+    pd.to_pickle([1, 2, 3], tmp_path / 'c.pkl')
+    assert load_data(str(tmp_path / 'c.pkl')) == 'unsupported'
+    marker = tmp_path / 'ran'
+    with open(tmp_path / 'd.pkl', 'wb') as f:
+        pickle.dump(_Evil(os.system, (f'touch {marker}',)), f)
+    assert load_data(str(tmp_path / 'd.pkl')) == 'unsupported'
+    assert not marker.exists()
