@@ -20,13 +20,13 @@ not on the list is refused, not loaded: it is reported, never guessed at.
 """
 
 import bz2
+import copyreg
 import gzip
 import importlib
 import io
 import lzma
 import pickle
 import sys
-import types
 
 import numpy as np
 import pandas as pd
@@ -114,6 +114,15 @@ for _c in _SAFE_LIBRARY_CLASSES + _pandas_internals_managers() + [pd.NA.__class_
     _SAFE_OBJECTS.add(id(_c))
 _SAFE_NA = {id(pd.NA), id(pd.NaT)}
 
+_NP_RECONSTRUCT = np._core.multiarray._reconstruct
+_PYX_UNPICKLERS = set()
+for _m, _n in (('pandas._libs.arrays', '__pyx_unpickle_NDArrayBacked'),
+               ('pandas._libs.interval', '__pyx_unpickle_IntervalMixin')):
+    try:
+        _PYX_UNPICKLERS.add(_resolve(_m, _n))
+    except Exception:  # not in this pandas version
+        pass
+
 
 def _is_safe_library_object(obj):
     if id(obj) in _SAFE_OBJECTS or id(obj) in _SAFE_NA:
@@ -140,34 +149,71 @@ def _safe_encode(obj, encoding='utf-8', errors='strict'):
 
 _MISSING = object()
 
-# Objects BUILD must never modify: anything that is shared by the whole process
-# rather than created by this pickle
-_SHARED_TYPES = (type, types.FunctionType, types.BuiltinFunctionType, types.MethodType,
-                 types.BuiltinMethodType, types.ModuleType)
+def _fresh_from_reduce(func, args):
+    """True if calling func(*args) is certain to return a new object, never a
+    shared or cached one (pd.NaT, a cached time zone or dtype)."""
+    if func is _NP_RECONSTRUCT or func in _PYX_UNPICKLERS:
+        return True    # allocate a new array / pandas array, always
+    if func is copyreg._reconstructor:
+        return len(args) >= 2 and args[1] is object          # object.__new__(cls)
+    if func is np.dtype:
+        return len(args) >= 3 and args[2] is True            # np.dtype(..., copy=True)
+    return False
+
+
+def _fresh_from_newobj(cls):
+    """cls.__new__(cls, ...) is a new object when __new__ is object's own."""
+    return isinstance(cls, type) and cls.__new__ is object.__new__
 
 
 class RestrictedUnpickler(pickle._Unpickler):
-    """The pure-Python unpickler (the C one cannot have its BUILD changed), with
-    find_class limited to the allowlist and BUILD refused on shared objects."""
+    """The pure-Python unpickler (the C one cannot have its opcodes changed),
+    with find_class limited to the allowlist, and BUILD -- which sets an
+    object's state -- allowed only on objects this pickle itself created.
+    Without that, BUILD on a class, a function or a shared instance (pd.NaT,
+    a cached time zone) would change it for everything read afterwards."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._globals = set()   # ids of everything find_class has handed out
+        self._fresh = {}   # id -> object, for objects created by this pickle (kept alive so ids stay unique)
+
+    def _mark_fresh(self, obj):
+        if obj is not pd.NaT and obj is not pd.NA:
+            self._fresh[id(obj)] = obj
 
     def find_class(self, module, name):
-        obj = self._find_class(module, name)
-        self._globals.add(id(obj))
-        return obj
+        return self._find_class(module, name)
+
+    def load_reduce(self):
+        func, args = self.stack[-2], self.stack[-1]
+        super().load_reduce()
+        if _fresh_from_reduce(func, args):
+            self._mark_fresh(self.stack[-1])
+
+    def load_newobj(self):
+        cls = self.stack[-2]
+        super().load_newobj()
+        if _fresh_from_newobj(cls):
+            self._mark_fresh(self.stack[-1])
+
+    def load_newobj_ex(self):
+        cls = self.stack[-3]
+        super().load_newobj_ex()
+        if _fresh_from_newobj(cls):
+            self._mark_fresh(self.stack[-1])
 
     def load_build(self):
         target = self.stack[-2]   # the top of the stack is the state; below it, what it is applied to
-        if id(target) in self._globals or isinstance(target, _SHARED_TYPES):
+        if self._fresh.get(id(target)) is not target:
             raise UnsafePickleError(
-                f"setting state on {getattr(target, '__qualname__', type(target).__name__)} "
-                "(a class or function shared by the whole program) is not allowed")
+                f"setting state on {getattr(target, '__qualname__', type(target).__name__)} is not "
+                "allowed: it was not created by this pickle, so it may be shared by the whole program")
         super().load_build()
 
     dispatch = dict(pickle._Unpickler.dispatch)
+    dispatch[pickle.REDUCE[0]] = load_reduce
+    dispatch[pickle.NEWOBJ[0]] = load_newobj
+    dispatch[pickle.NEWOBJ_EX[0]] = load_newobj_ex
     dispatch[pickle.BUILD[0]] = load_build
 
     def _find_class(self, module, name):

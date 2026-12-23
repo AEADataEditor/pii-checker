@@ -588,3 +588,35 @@ def test_flatten_pickled_frame_name_clashes():
     assert list(_flatten_pickled_frame(a).columns) == ['name', 'name.1', 'v']
     b = pd.DataFrame([[1, 2, 3]], columns=['a', 'a.1', 'a'])
     assert list(_flatten_pickled_frame(b).columns) == ['a', 'a.1', 'a.2']
+
+
+def test_safe_pickle_cannot_modify_shared_objects_returned_by_constructors():
+    # allowed constructors can return process-wide singletons (pd.NaT, cached time
+    # zones, builtin dtypes); BUILD must not change them
+    import pickle
+    import pandas as pd
+    import pytest
+    import safe_pickle
+    P = pickle
+
+    def s(x):
+        b = x.encode()
+        return P.BINUNICODE + len(b).to_bytes(4, 'little') + b
+
+    def reduce_then_build(module, name, args):
+        return (P.PROTO + b'\x02' + P.GLOBAL + f"{module}\n{name}\n".encode() + args + P.REDUCE
+                + P.EMPTY_DICT + s('marker') + s('POISONED') + P.SETITEM + P.BUILD + P.STOP)
+    cases = [
+        ('pandas._libs.tslibs.nattype', '_nat_unpickle', P.EMPTY_TUPLE),
+        ('dateutil.tz.tz', 'tzutc', P.EMPTY_TUPLE),
+        ('dateutil.tz.tz', 'tzoffset', P.MARK + s('X') + P.BININT + (3600).to_bytes(4, 'little') + P.TUPLE),
+        ('numpy', 'dtype', P.MARK + s('f8') + P.NEWFALSE + P.NEWFALSE + P.TUPLE),   # copy=False: the shared dtype
+        ('copyreg', '_reconstructor', P.MARK + P.GLOBAL + b'pandas\nDataFrame\n' + P.GLOBAL + b'pandas\nDataFrame\n'
+         + P.NONE + P.TUPLE),                                                       # base not object
+    ]
+    for module, name, args in cases:
+        with pytest.raises(safe_pickle.UnsafePickleError):
+            safe_pickle.loads(reduce_then_build(module, name, args))
+    assert not hasattr(pd.NaT, 'marker')
+    from dateutil.tz import tzoffset, tzutc
+    assert not hasattr(tzutc(), 'marker') and not hasattr(tzoffset('X', 3600), 'marker')
