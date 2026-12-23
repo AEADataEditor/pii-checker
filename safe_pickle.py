@@ -149,15 +149,18 @@ def _safe_encode(obj, encoding='utf-8', errors='strict'):
 
 _MISSING = object()
 
-def _fresh_from_reduce(func, args):
-    """True if calling func(*args) is certain to return a new object, never a
+def _fresh_from_reduce(func, args, result):
+    """True if func(*args), which returned result, is certain to have made a new object, never a
     shared or cached one (pd.NaT, a cached time zone or dtype)."""
     if func is _NP_RECONSTRUCT or func in _PYX_UNPICKLERS:
         return True    # allocate a new array / pandas array, always
     if func is copyreg._reconstructor:
         return len(args) >= 2 and args[1] is object          # object.__new__(cls)
     if func is np.dtype:
-        return len(args) >= 3 and args[2] is True            # np.dtype(..., copy=True)
+        # np.dtype(spec, align, copy=True) from a type name; with a dtype object as
+        # spec it can return that same object, which may be shared
+        return (len(args) >= 3 and args[2] is True and isinstance(args[0], str)
+                and result is not args[0])
     return False
 
 
@@ -187,7 +190,7 @@ class RestrictedUnpickler(pickle._Unpickler):
     def load_reduce(self):
         func, args = self.stack[-2], self.stack[-1]
         super().load_reduce()
-        if _fresh_from_reduce(func, args):
+        if _fresh_from_reduce(func, args, self.stack[-1]):
             self._mark_fresh(self.stack[-1])
 
     def load_newobj(self):
