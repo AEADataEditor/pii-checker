@@ -77,7 +77,8 @@ def _parse_think(raw: str):
 
 
 # Whether the model should "think" (reason before answering). Thinking makes each
-# call several times slower; in our tests it did not change the evaluations.
+# call several times slower. In a small test (one package, 21 columns) it changed no
+# direct-PII flag, though some borderline flags (internal ID, possible indirect) differed.
 #
 # LLM_THINK applies to every provider that supports it: 'true'/'false' send that
 # value, empty sends nothing (the server or model default decides). Unset, thinking
