@@ -467,3 +467,71 @@ def test_loader_reads_pickles_into_plain_tables(tmp_path):
         pickle.dump(_Evil(os.system, (f'touch {marker}',)), f)
     assert load_data(str(tmp_path / 'd.pkl')) == 'unsupported'
     assert not marker.exists()
+
+
+def test_long_file_steps_report_start_and_end(tmp_path, monkeypatch, caplog):
+    import re
+    import main
+    monkeypatch.setattr(main, 'LOG_LOAD_MIN_BYTES', 0)
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    order = [next(i for i, l in enumerate(lines) if f'{word}: a.csv' in l)
+             for word in ('Loading', 'Loaded', 'Inspecting', 'Inspected', 'Processing')]
+    assert order == sorted(order)
+    ts = r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d '
+    assert any(re.match(ts + r'Loaded: a\.csv — 200 rows × 2 columns in .* s$', l) for l in lines)
+    assert any(re.match(ts + r'Inspected: a\.csv — \d+ of 2 columns are candidates, in .* s$', l)
+               for l in lines)
+
+
+def test_small_file_steps_stay_quiet(tmp_path, monkeypatch, caplog):
+    lines = _run_small_package(tmp_path, monkeypatch, caplog)
+    assert not any(w in l for l in lines for w in ('Loading:', 'Loaded:', 'Inspecting:', 'Inspected:'))
+
+
+def test_no_progress_hides_file_step_lines(tmp_path, monkeypatch, caplog):
+    import main
+    monkeypatch.setattr(main, 'LOG_LOAD_MIN_BYTES', 0)
+    monkeypatch.setattr(main, 'LOG_INSPECT_MIN_CELLS', 0)
+    lines = _run_small_package(tmp_path, monkeypatch, caplog, show_progress=False)
+    assert not any(w in l for l in lines for w in ('Loading:', 'Loaded:', 'Inspecting:', 'Inspected:'))
+
+
+def test_large_dta_read_in_parallel_matches_single_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    df = pd.DataFrame({'treat': [0, 1, 2] * 400, 'x': [0.5, 1.25, 3.0] * 400,
+                       'name': [f"Person {i}" for i in range(1200)]})
+    path = tmp_path / 'wide.dta'
+    pyreadstat.write_dta(df, str(path), variable_value_labels={'treat': {0: 'control', 1: 'T1', 2: 'T2'}})
+    single = loader.load_data(str(path))[0][2]
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)   # force the parallel path
+    calls = []
+    real = pyreadstat.read_file_multiprocessing
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing',
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    parallel = loader.load_data(str(path))[0][2]
+    assert calls and parallel.equals(single)
+    assert list(single['treat'][:3]) == ['control', 'T1', 'T2']
+    assert len(loader.load_data(str(path), max_rows=10)[0][2]) == 10   # row limit: one process
+
+
+def test_parallel_dta_read_falls_back_to_one_process(tmp_path, monkeypatch):
+    import pandas as pd
+    import pyreadstat
+    import loader
+    path = tmp_path / 'small.dta'
+    pyreadstat.write_dta(pd.DataFrame({'a': [1, 2, 3]}), str(path))
+    monkeypatch.setattr(loader, 'DTA_MULTIPROCESS_MIN_BYTES', 0)
+    def boom(*a, **k):
+        raise RuntimeError("pool broke")
+    monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing', boom)
+    assert list(loader.load_data(str(path))[0][2]['a']) == [1, 2, 3]
+
+
+def test_max_decimals_counts_distinct_values():
+    import pandas as pd
+    import column_filter
+    assert column_filter._max_decimals(pd.Series([1.0, 2.0] * 1000)) == 0
+    assert column_filter._max_decimals(pd.Series([0.5, 12.34567, 0.5, 3.0])) == 5
+    assert column_filter._max_decimals(pd.Series([7.25] * 5000 + [7.123])) == 3
