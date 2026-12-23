@@ -388,3 +388,11 @@ def test_parallel_dta_read_falls_back_to_one_process(tmp_path, monkeypatch):
         raise RuntimeError("pool broke")
     monkeypatch.setattr(pyreadstat, 'read_file_multiprocessing', boom)
     assert list(loader.load_data(str(path))[0][2]['a']) == [1, 2, 3]
+
+
+def test_max_decimals_counts_distinct_values():
+    import pandas as pd
+    import column_filter
+    assert column_filter._max_decimals(pd.Series([1.0, 2.0] * 1000)) == 0
+    assert column_filter._max_decimals(pd.Series([0.5, 12.34567, 0.5, 3.0])) == 5
+    assert column_filter._max_decimals(pd.Series([7.25] * 5000 + [7.123])) == 3
